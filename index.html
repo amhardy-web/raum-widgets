@@ -1,0 +1,319 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=2,shrink-to-fit=no">
+<meta name="mrbd-web-app-capable" content="yes">
+<meta name="description" content="Raum-Widgets: Widgets um dich herum platzieren, die an ihrer Stelle bleiben">
+<title>Raum-Widgets</title>
+<style>
+  :root { --accent:#38e1ff; --accent2:#ffd23f; --text:#ffffff; --dim:#8fa3b0; }
+  * { box-sizing:border-box; }
+  html,body { margin:0; height:100%; background:#000; color:var(--text);
+    font-family:-apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif; overflow:hidden; }
+  #world { position:fixed; inset:0; touch-action:none; }
+  .widget { position:absolute; left:0; top:0; width:220px; min-height:110px; padding:14px 16px;
+    background:#000; border:3px solid var(--accent); border-radius:22px; color:var(--text);
+    font:inherit; text-align:left; cursor:pointer; will-change:transform; }
+  .widget:focus-visible, .widget:focus { outline:4px solid var(--accent2); outline-offset:4px; }
+  .widget .lbl { font-size:18px; color:var(--accent); font-weight:700; letter-spacing:.5px; }
+  .widget .big { font-size:46px; font-weight:800; line-height:1.1; font-variant-numeric:tabular-nums; }
+  .widget .small { font-size:20px; color:var(--dim); }
+  .widget .note { font-size:24px; line-height:1.25; white-space:pre-wrap; word-break:break-word; max-height:150px; overflow:hidden; }
+  .widget.moving { border-color:var(--accent2); border-style:dashed; }
+  .widget.alarm { animation:blink .5s steps(2) infinite; }
+  @keyframes blink { 50% { border-color:#ff4d6d; color:#ff4d6d; } }
+  .edge { position:absolute; width:0; height:0; border:12px solid transparent; pointer-events:none; }
+  #cross { position:fixed; left:50%; top:50%; width:18px; height:18px; margin:-9px; border:2px solid var(--dim);
+    border-radius:50%; display:none; pointer-events:none; }
+  #menuBtn { position:fixed; left:50%; bottom:14px; transform:translateX(-50%); }
+  button.ui { background:#000; color:var(--text); border:3px solid var(--dim); border-radius:999px;
+    font:inherit; font-size:22px; font-weight:700; padding:10px 22px; cursor:pointer; }
+  button.ui:focus, button.ui:focus-visible { border-color:var(--accent2); outline:none; color:var(--accent2); }
+  #sheet { position:fixed; left:50%; top:50%; transform:translate(-50%,-50%); width:min(92vw,520px);
+    max-height:92vh; overflow:auto; background:#000; border:3px solid var(--accent); border-radius:26px;
+    padding:18px; display:none; }
+  #sheet h2 { margin:0 0 12px; font-size:26px; color:var(--accent); }
+  #sheet .grid { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
+  #sheet .grid button.ui { width:100%; border-radius:18px; }
+  #sheet p { font-size:20px; color:var(--dim); margin:6px 0 12px; }
+  #sheet input { width:100%; font:inherit; font-size:24px; padding:10px; color:#fff; background:#000;
+    border:3px solid var(--dim); border-radius:14px; margin-bottom:10px; }
+  #sheet input:focus { border-color:var(--accent2); outline:none; }
+  #hint { position:fixed; left:0; right:0; top:12px; text-align:center; font-size:18px; color:var(--dim); pointer-events:none; }
+  #start { position:fixed; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:16px; padding:30px; text-align:center; }
+  #start h1 { font-size:34px; margin:0; color:var(--accent); }
+  #start p { font-size:21px; color:var(--dim); margin:0; max-width:480px; }
+</style>
+</head>
+<body>
+<div id="world" aria-label="Widgets im Raum"></div>
+<div id="cross"></div>
+<div id="hint"></div>
+<button id="menuBtn" class="ui" type="button">☰ Menü</button>
+<div id="sheet" role="dialog" aria-modal="true"></div>
+<div id="start">
+  <h1>Raum-Widgets</h1>
+  <p>Schau geradeaus und tippe auf Start. Danach platzierst du Widgets um dich herum – sie bleiben dort, wenn du den Kopf drehst.</p>
+  <button id="startBtn" class="ui" type="button">▶ Start</button>
+</div>
+
+<script>
+(() => {
+  'use strict';
+  const STORE = 'raumwidgets.v1';
+  const AXES = [ ['-Z',[0,0,-1]], ['+Y',[0,1,0]], ['-Y',[0,-1,0]], ['+X',[1,0,0]], ['-X',[-1,0,0]], ['+Z',[0,0,1]] ];
+  const TYPES = { clock:'Uhr', timer:'Timer', counter:'Zähler', note:'Notiz' };
+
+  let state = load() || { widgets:[], yaw0:0, pitch0:0, axis:0, mirror:false, ppd:30 };
+  let raw = { yaw:0, pitch:0 };
+  let view = { yaw:0, pitch:0 };
+  let gotSensor = false, sim = { yaw:0, pitch:0 };
+  let movingId = null, moveBackup = null;
+  const els = new Map();
+
+  function load() { try { return JSON.parse(localStorage.getItem(STORE)); } catch(e) { return null; } }
+  function save() { try { localStorage.setItem(STORE, JSON.stringify(state)); } catch(e) {} }
+  const $ = id => document.getElementById(id);
+  const world = $('world'), sheet = $('sheet'), hint = $('hint');
+  const uid = () => Math.random().toString(36).slice(2,9);
+  const angDiff = (a,b) => { let d = (a - b) % 360; if (d > 180) d -= 360; if (d < -180) d += 360; return d; };
+
+  function onOrient(e) {
+    if (e.alpha == null || e.beta == null || e.gamma == null) return;
+    gotSensor = true;
+    const d = Math.PI/180, a=e.alpha*d, b=e.beta*d, g=e.gamma*d;
+    const cA=Math.cos(a), sA=Math.sin(a), cB=Math.cos(b), sB=Math.sin(b), cG=Math.cos(g), sG=Math.sin(g);
+    const R = [
+      [cA*cG - sA*sB*sG, -cB*sA, cG*sA*sB + cA*sG],
+      [cG*sA + cA*sB*sG,  cA*cB, sA*sG - cA*cG*sB],
+      [-cB*sG,            sB,    cB*cG]
+    ];
+    const f = AXES[state.axis][1];
+    const F = [0,1,2].map(i => R[i][0]*f[0] + R[i][1]*f[1] + R[i][2]*f[2]);
+    raw.yaw = Math.atan2(F[0], F[1]) / d;
+    raw.pitch = Math.asin(Math.max(-1, Math.min(1, F[2]))) / d;
+  }
+  async function enableSensor() {
+    try {
+      if (typeof DeviceOrientationEvent !== 'undefined' && typeof DeviceOrientationEvent.requestPermission === 'function') {
+        await DeviceOrientationEvent.requestPermission();
+      }
+    } catch(e) {}
+    window.addEventListener('deviceorientation', onOrient);
+  }
+  function currentRaw() { return gotSensor ? raw : sim; }
+  function recenter() {
+    const r = currentRaw();
+    state.yaw0 = r.yaw; state.pitch0 = r.pitch; save();
+  }
+
+  let drag = null, dragMoved = 0;
+  world.addEventListener('pointerdown', e => { drag = { x:e.clientX, y:e.clientY }; dragMoved = 0; });
+  window.addEventListener('pointermove', e => {
+    if (!drag || gotSensor) return;
+    dragMoved += Math.abs(e.clientX - drag.x) + Math.abs(e.clientY - drag.y);
+    sim.yaw -= (e.clientX - drag.x) / state.ppd;
+    sim.pitch = Math.max(-80, Math.min(80, sim.pitch + (e.clientY - drag.y) / state.ppd));
+    drag = { x:e.clientX, y:e.clientY };
+  });
+  window.addEventListener('pointerup', () => drag = null);
+
+  function fmt(sec) { sec = Math.max(0, Math.ceil(sec)); return Math.floor(sec/60) + ':' + String(sec%60).padStart(2,'0'); }
+  function content(w) {
+    const now = new Date();
+    switch (w.type) {
+      case 'clock':
+        return `<div class="lbl">UHR</div><div class="big">${now.toLocaleTimeString('de-DE',{hour:'2-digit',minute:'2-digit'})}</div>
+                <div class="small">${now.toLocaleDateString('de-DE',{weekday:'long',day:'numeric',month:'long'})}</div>`;
+      case 'timer': {
+        let left = w.data.left || 0;
+        if (w.data.end) left = (w.data.end - Date.now()) / 1000;
+        const run = !!w.data.end && left > 0;
+        return `<div class="lbl">TIMER</div><div class="big">${fmt(left)}</div><div class="small">${run ? 'läuft' : (w.data.end ? 'fertig!' : 'tippen zum Starten')}</div>`;
+      }
+      case 'counter':
+        return `<div class="lbl">${esc(w.data.title || 'ZÄHLER')}</div><div class="big">${w.data.n || 0}</div><div class="small">tippen für +1 / −1</div>`;
+      case 'note':
+        return `<div class="lbl">NOTIZ</div><div class="note">${esc(w.data.text || 'Tippen zum Schreiben')}</div>`;
+    }
+    return '';
+  }
+  function esc(s) { return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+
+  function ensureEl(w) {
+    let o = els.get(w.id);
+    if (!o) {
+      const el = document.createElement('button');
+      el.type = 'button'; el.className = 'widget';
+      el.addEventListener('click', () => { if (dragMoved < 8) openWidget(w.id); });
+      const edge = document.createElement('div'); edge.className = 'edge';
+      world.append(el, edge);
+      o = { el, edge, visible:null, html:'' };
+      els.set(w.id, o);
+    }
+    return o;
+  }
+  function removeEl(id) { const o = els.get(id); if (o) { o.el.remove(); o.edge.remove(); els.delete(id); } }
+
+  function refreshContent() {
+    for (const w of state.widgets) {
+      const o = ensureEl(w), html = content(w);
+      if (html !== o.html) { o.el.innerHTML = html; o.html = html; o.el.setAttribute('aria-label', TYPES[w.type]); }
+      const alarm = w.type === 'timer' && w.data.end && Date.now() >= w.data.end && !w.data.ack;
+      o.el.classList.toggle('alarm', !!alarm);
+      o.el.classList.toggle('moving', w.id === movingId);
+    }
+  }
+
+  function frame() {
+    const r = currentRaw();
+    const ty = angDiff(r.yaw, state.yaw0) * (state.mirror ? -1 : 1);
+    const tp = r.pitch - state.pitch0;
+    view.yaw += angDiff(ty, view.yaw) * 0.35;
+    view.pitch += (tp - view.pitch) * 0.35;
+    const W = innerWidth, H = innerHeight, cx = W/2, cy = H/2;
+    for (const w of state.widgets) {
+      const o = els.get(w.id); if (!o) continue;
+      if (w.id === movingId) { w.yaw = view.yaw; w.pitch = view.pitch; }
+      const x = cx + angDiff(w.yaw, view.yaw) * state.ppd;
+      const y = cy - (w.pitch - view.pitch) * state.ppd;
+      const ww = o.el.offsetWidth, hh = o.el.offsetHeight;
+      const vis = x + ww/2 > 0 && x - ww/2 < W && y + hh/2 > 0 && y - hh/2 < H;
+      if (vis !== o.visible) {
+        o.visible = vis;
+        o.el.style.visibility = vis ? 'visible' : 'hidden';
+        o.el.tabIndex = vis ? 0 : -1;
+        o.edge.style.display = vis ? 'none' : 'block';
+      }
+      if (vis) {
+        o.el.style.transform = `translate(${(x - ww/2).toFixed(1)}px,${(y - hh/2).toFixed(1)}px)`;
+      } else {
+        const dx = x - cx, dy = y - cy, k = Math.min((cx-16)/Math.abs(dx||1e-6), (cy-16)/Math.abs(dy||1e-6));
+        const ex = cx + dx*k, ey = cy + dy*k, ang = Math.atan2(dy, dx);
+        o.edge.style.left = (ex - 12) + 'px'; o.edge.style.top = (ey - 12) + 'px';
+        o.edge.style.borderLeftColor = 'var(--accent)';
+        o.edge.style.transform = `rotate(${ang}rad)`;
+      }
+    }
+    requestAnimationFrame(frame);
+  }
+
+  function openSheet(html, bind) {
+    sheet.innerHTML = html; sheet.style.display = 'block';
+    world.inert = true; $('menuBtn').style.display = 'none';
+    bind && bind();
+    const first = sheet.querySelector('input,button'); first && first.focus();
+  }
+  function closeSheet() {
+    sheet.style.display = 'none'; sheet.innerHTML = '';
+    world.inert = false; $('menuBtn').style.display = '';
+    $('menuBtn').focus();
+  }
+  function btn(id, label) { return `<button class="ui" type="button" data-a="${id}">${label}</button>`; }
+  function on(map) { sheet.querySelectorAll('[data-a]').forEach(b => b.addEventListener('click', () => map[b.dataset.a] && map[b.dataset.a]())); }
+
+  function openMenu() {
+    if (movingId) return;
+    openSheet(`<h2>Menü</h2><p>Neue Widgets erscheinen dort, wo du gerade hinschaust.</p>
+      <div class="grid">${btn('clock','+ Uhr')}${btn('timer','+ Timer')}${btn('counter','+ Zähler')}${btn('note','+ Notiz')}
+      ${btn('center','⌖ Ausrichten')}${btn('settings','⚙ Einstellungen')}${btn('close','✕ Schließen')}</div>`,
+      () => on({
+        clock:()=>add('clock'), timer:()=>add('timer'), counter:()=>add('counter'), note:()=>add('note'),
+        center:()=>{ recenter(); closeSheet(); flash('Ausgerichtet: Hier ist jetzt vorne'); },
+        settings:openSettings, close:closeSheet
+      }));
+  }
+  function add(type) {
+    const w = { id:uid(), type, yaw:view.yaw, pitch:view.pitch, data:{} };
+    state.widgets.push(w); save(); closeSheet(); refreshContent();
+    if (type === 'note') openWidget(w.id);
+  }
+
+  function openSettings() {
+    const s = () => `<h2>Einstellungen</h2>
+      <p>Falls die Widgets beim Kopfdrehen falsch mitwandern: Sensor-Achse wechseln, bis es passt.</p>
+      <div class="grid">${btn('axis','Achse: ' + AXES[state.axis][0])}${btn('mirror','Spiegeln: ' + (state.mirror?'an':'aus'))}
+      ${btn('zin','Abstand −')}${btn('zout','Abstand +')}${btn('wipe','Alle löschen')}${btn('back','← Zurück')}</div>
+      <p>Abstand: ${state.ppd} px/Grad · Sensor: ${gotSensor ? 'aktiv' : 'nicht aktiv (Ziehen zum Umsehen)'}</p>`;
+    const bind = () => on({
+      axis:()=>{ state.axis = (state.axis+1) % AXES.length; save(); setTimeout(()=>{ recenter(); }, 80); re('axis'); },
+      mirror:()=>{ state.mirror = !state.mirror; save(); re('mirror'); },
+      zin:()=>{ state.ppd = Math.max(10, state.ppd-4); save(); re('zin'); },
+      zout:()=>{ state.ppd = Math.min(80, state.ppd+4); save(); re('zout'); },
+      wipe:()=>{ state.widgets.forEach(w=>removeEl(w.id)); state.widgets = []; save(); re('wipe'); },
+      back:openMenu
+    });
+    const re = (focusA) => { sheet.innerHTML = s(); bind(); const b = sheet.querySelector(`[data-a="${focusA}"]`); b && b.focus(); };
+    openSheet(s(), bind);
+  }
+
+  function openWidget(id) {
+    const w = state.widgets.find(x => x.id === id); if (!w || movingId) return;
+    let extra = '', map = {};
+    if (w.type === 'timer') {
+      if (w.data.end && Date.now() >= w.data.end) { w.data.ack = true; }
+      const running = w.data.end && Date.now() < w.data.end;
+      extra = running ? btn('stop','■ Stopp') : `${btn('t60','1:00')}${btn('t90','1:30')}${btn('t120','2:00')}${btn('t180','3:00')}`;
+      const start = s => () => { w.data = { end: Date.now() + s*1000 }; save(); closeSheet(); };
+      map = { t60:start(60), t90:start(90), t120:start(120), t180:start(180),
+              stop:()=>{ w.data = { left:Math.max(0,(w.data.end-Date.now())/1000) }; save(); closeSheet(); } };
+    } else if (w.type === 'counter') {
+      extra = `${btn('plus','+1')}${btn('minus','−1')}${btn('reset','↺ Null')}`;
+      const set = n => { w.data.n = n; save(); refreshContent(); };
+      map = { plus:()=>set((w.data.n||0)+1), minus:()=>set((w.data.n||0)-1), reset:()=>set(0) };
+    }
+    const noteInput = w.type === 'note' || w.type === 'counter';
+    const html = `<h2>${TYPES[w.type]}</h2>
+      ${noteInput ? `<input id="txt" type="text" placeholder="${w.type==='note'?'Notiz schreiben…':'Name, z. B. Liegestütze'}" value="${esc(w.type==='note'?(w.data.text||''):(w.data.title||''))}">` : ''}
+      <div class="grid">${extra}${btn('move','✥ Verschieben')}${btn('del','🗑 Löschen')}${btn('close','✓ Fertig')}</div>`;
+    openSheet(html, () => {
+      on(Object.assign(map, {
+        move:()=>{ movingId = w.id; moveBackup = { yaw:w.yaw, pitch:w.pitch }; closeSheet(); showMoveBar(); },
+        del:()=>{ state.widgets = state.widgets.filter(x => x.id !== w.id); removeEl(w.id); save(); closeSheet(); },
+        close:closeSheet
+      }));
+      const t = $('txt');
+      if (t) {
+        const upd = () => { if (w.type==='note') w.data.text = t.value; else w.data.title = t.value; save(); refreshContent(); };
+        t.addEventListener('input', upd); t.addEventListener('change', upd);
+      }
+    });
+    refreshContent();
+  }
+
+  function showMoveBar() {
+    const mb = $('menuBtn'); mb.textContent = '✓ Hier ablegen'; $('cross').style.display = 'block';
+    hint.textContent = 'Kopf drehen – das Widget folgt deinem Blick';
+    const cancel = document.createElement('button');
+    cancel.className = 'ui'; cancel.type = 'button'; cancel.id = 'cancelMove'; cancel.textContent = '✕';
+    cancel.style.cssText = 'position:fixed;right:14px;bottom:14px;';
+    cancel.onclick = () => { const w = state.widgets.find(x => x.id === movingId); if (w) Object.assign(w, moveBackup); endMove(); };
+    document.body.append(cancel); world.inert = true; mb.focus();
+  }
+  function endMove() {
+    movingId = null; save(); $('menuBtn').textContent = '☰ Menü'; $('cross').style.display = 'none';
+    hint.textContent = ''; const c = $('cancelMove'); c && c.remove(); world.inert = false; refreshContent();
+  }
+  let flashT = 0;
+  function flash(msg) { hint.textContent = msg; clearTimeout(flashT); flashT = setTimeout(() => { if (!movingId) hint.textContent = ''; }, 2500); }
+
+  $('menuBtn').addEventListener('click', () => { if (movingId) endMove(); else openMenu(); });
+  $('startBtn').addEventListener('click', async () => {
+    await enableSensor();
+    $('start').style.display = 'none';
+    setTimeout(() => {
+      if (!gotSensor) flash('Kein Bewegungssensor – zum Umsehen ziehen');
+      else if (!state.widgets.length) recenter();
+      if (!state.widgets.length) openMenu();
+    }, 600);
+    $('menuBtn').focus();
+  });
+
+  refreshContent();
+  setInterval(refreshContent, 500);
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
